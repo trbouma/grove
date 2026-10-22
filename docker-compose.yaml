@@ -19,7 +19,11 @@ services:
       GROVE_SERVICE_NSEC: ${GROVE_SERVICE_NSEC:-}
       GROVE_SERVICE_MANAGEMENT: ${GROVE_SERVICE_MANAGEMENT:-independent}
     volumes:
-      - "${GROVE_DATA_PATH:-./data}:/data"
+      - type: bind
+        source: "${GROVE_DATA_PATH:?Set GROVE_DATA_PATH in .env to the existing Grove data directory}"
+        target: /data
+        bind:
+          create_host_path: false
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m

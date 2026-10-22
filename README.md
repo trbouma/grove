@@ -70,7 +70,7 @@ poetry run pytest
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GROVE_DATA_DIR` | `./data` | Persistent SQLite metadata and blob files. |
-| `GROVE_DATA_PATH` | `./data` | Docker host directory mounted at `/data`. |
+| `GROVE_DATA_PATH` | required | Docker host directory mounted at `/data`. |
 | `GROVE_UID` / `GROVE_GID` | `1000` / `1000` | Container process identity; should own the Docker data path. |
 | `GROVE_BIND_ADDRESS` | `127.0.0.1` | Docker host address on which the published port listens. |
 | `GROVE_PORT` | `8000` | Docker host port mapped to Grove. |
@@ -166,3 +166,31 @@ Open `http://127.0.0.1:8000`. Build the same strict site produced by CI with:
 ```bash
 poetry run mkdocs build --strict
 ```
+
+## Explicit Docker storage paths
+
+Storage settings in `.env` are required. Both an absent/empty setting and a
+missing host directory fail instead of selecting a fallback or creating a new
+empty directory. Set the path to the CURRENT data, not an older backup:
+
+```dotenv
+GROVE_DATA_PATH=/absolute/path/to/current/grove-data
+```
+
+These settings are Docker host paths; internal container paths stay unchanged.
+Keep `.env` ignored by Git and backed up with the matching instance secrets.
+This configuration does not copy or migrate data. Before converting a deployment
+from a named volume, stop all services sharing its database, take a consistent
+backup and explicitly migrate the current directory with ownership preserved.
+Keep the old copy until the new mounts, identities and application data are
+verified. For a fresh installation only, pre-create a directory writable by the
+container's configured user. Never create an empty replacement for an existing
+instance. The Grove path above is a placeholder; replace it with the actual current directory.
+
+Verify the external drive is mounted before startup (for Beelink, `mountpoint /mnt/lexar`). `create_host_path: false` checks directory existence, not drive
+identity; it cannot detect an unmounted drive if a directory already exists
+underneath the mount point. This applies to Docker restarts at boot too.
+
+Run `docker compose config --quiet` before deployment and inspect the actual
+container mounts afterward. Keep storage selection in `.env` rather than local
+Compose edits, so refreshes do not require stashing deployment configuration.
