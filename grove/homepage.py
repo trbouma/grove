@@ -1,38 +1,13 @@
-"""Server-rendered public home page for a Grove Blossom server."""
+"""Server-rendered public pages for a Grove Blossom server."""
 
 from __future__ import annotations
 
 from html import escape
 
+from grove.store import StorageSummary
 
-def render_homepage(
-    *,
-    version: str,
-    public_url: str,
-    server_name: str,
-    max_blob_size: int,
-    supported_buds: list[str],
-    service_npub: str | None,
-    service_fips_ipv6_address: str | None,
-    service_management: str,
-    service_state: str,
-) -> str:
-    """Render a browser-facing server overview with escaped configuration."""
 
-    values = {
-        "version": escape(version),
-        "public_url": escape(public_url),
-        "server_name": escape(server_name),
-        "max_blob_size": escape(_format_size(max_blob_size)),
-        "supported_buds": escape(", ".join(f"BUD-{bud}" for bud in supported_buds)),
-        "service_npub": escape(service_npub or "Not configured"),
-        "service_fips_ipv6_address": escape(
-            service_fips_ipv6_address or "Not configured"
-        ),
-        "service_management": escape(service_management),
-        "service_state": escape(service_state),
-    }
-
+def _page_header(title: str) -> str:
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -41,7 +16,7 @@ def render_homepage(
   <meta name="description" content="Grove local-first Blossom blob storage">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="assets/grove-logo.png" type="image/png">
-  <title>Grove | Local-first Blossom storage</title>
+  <title>Grove | {escape(title)}</title>
   <style>
     :root {{
       color-scheme: light;
@@ -157,6 +132,15 @@ def render_homepage(
     }}
     .links a {{ font-weight: 680; text-decoration-thickness: 1px; }}
     .links .version {{ margin-left: auto; color: var(--muted); }}
+    .inventory h1 {{ font-size: clamp(2rem, 6vw, 3rem); }}
+    .inventory .panel {{ padding: clamp(1.25rem, 4vw, 2.25rem); }}
+    .inventory dt {{ color: var(--muted); font-size: 1rem; font-weight: 650; }}
+    .inventory dd {{
+      margin-top: .65rem; color: var(--forest); font-variant-numeric: tabular-nums;
+      font-size: clamp(2rem, 5vw, 3.6rem); font-weight: 750; line-height: 1.15;
+    }}
+    .inventory small {{ font-size: .5em; }}
+    .inventory p {{ color: var(--muted); font-size: .9rem; line-height: 1.6; }}
     @media (max-width: 47rem) {{
       .shell {{ width: min(100% - 1.2rem, 68rem); }}
       .hero, .grid {{ grid-template-columns: 1fr; }}
@@ -189,7 +173,40 @@ def render_homepage(
         <span>Grove Blossom server</span>
       </div>
       <div class="online">Online</div>
-    </header>
+    </header>"""
+
+
+def render_homepage(
+    *,
+    version: str,
+    public_url: str,
+    server_name: str,
+    max_blob_size: int,
+    supported_buds: list[str],
+    service_npub: str | None,
+    service_fips_ipv6_address: str | None,
+    service_management: str,
+    service_state: str,
+) -> str:
+    """Render a browser-facing server overview with escaped configuration."""
+
+    values = {
+        "version": escape(version),
+        "public_url": escape(public_url),
+        "server_name": escape(server_name),
+        "max_blob_size": escape(_format_size(max_blob_size)),
+        "supported_buds": escape(", ".join(f"BUD-{bud}" for bud in supported_buds)),
+        "service_npub": escape(service_npub or "Not configured"),
+        "service_fips_ipv6_address": escape(
+            service_fips_ipv6_address or "Not configured"
+        ),
+        "service_management": escape(service_management),
+        "service_state": escape(service_state),
+    }
+
+    return (
+        _page_header("Local-first Blossom storage")
+        + f"""
     <section class="hero">
       <div>
         <p class="eyebrow">Local-first encrypted blob storage</p>
@@ -252,6 +269,7 @@ def render_homepage(
       records locally while retaining standard Blossom interoperability.
     </aside>
     <nav class="links" aria-label="Server resources">
+      <a href="statistics">Statistics</a>
       <a href="health">Health</a>
       <a href="https://trbouma.github.io/grove/">Docs</a>
       <span class="version">Grove {values["version"]}</span>
@@ -270,6 +288,7 @@ def render_homepage(
   </script>
 </body>
 </html>"""
+    )
 
 
 def _format_size(size: int) -> str:
@@ -277,3 +296,41 @@ def _format_size(size: int) -> str:
     if size % mebibyte == 0:
         return f"{size // mebibyte} MiB"
     return f"{size:,} bytes"
+
+
+def render_statistics(snapshot: StorageSummary | None, *, overdue: bool) -> str:
+    if snapshot is None:
+        summary = "<p>Awaiting the first hourly storage summary.</p>"
+    else:
+        count, size, collected = snapshot
+        cadence = "Hourly update overdue" if overdue else "Updated hourly"
+        megabytes = "&lt;0.01" if 0 < size < 10_000 else f"{size / 1_000_000:,.2f}"
+        summary = f"""
+      <dl class="grid">
+        <div class="panel">
+          <dt>Stored objects</dt>
+          <dd>{count:,}</dd>
+        </div>
+        <div class="panel">
+          <dt>Total storage</dt>
+          <dd>{megabytes} <small>MB</small></dd>
+        </div>
+      </dl>
+      <p>Each unique object counts once, even when shared.
+        1 MB = 1,000,000 bytes.</p>
+      <p>Updated <time datetime="{collected.isoformat()}">
+        {collected:%Y-%m-%d %H:%M:%S} UTC</time> · {cadence}.</p>"""
+    return (
+        _page_header("Statistics")
+        + f"""
+    <section class="inventory">
+      <h1>Storage statistics</h1>
+      {summary}
+    </section>
+    <nav class="links" aria-label="Server resources">
+      <a href="./">Back to Grove</a>
+    </nav>
+  </main>
+</body>
+</html>"""
+    )

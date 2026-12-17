@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,8 +14,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from grove import __version__
 from grove.auth import AuthorizationError, validate_authorization
 from grove.config import Settings
-from grove.homepage import render_homepage
+from grove.homepage import render_homepage, render_statistics
 from grove.identity import bind_service_identity
+from grove.statistics import StatisticsWorker
 from grove.store import BlobStore, BlobTooLarge, HashMismatch, normalized_media_type
 
 BLOB_PATH = re.compile(r"^(?P<sha256>[0-9a-f]{64})(?:\.[A-Za-z0-9]{1,16})?$")
@@ -78,7 +80,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         bind_service_identity(configured.data_dir, npub=configured.service_npub)
         store.initialize()
-        yield
+        worker = StatisticsWorker(store)
+        app.state.statistics = worker
+        task = asyncio.create_task(worker.run())
+        try:
+            yield
+        finally:
+            worker.stopping.set()
+            await task
 
     app = FastAPI(
         title="Grove",
@@ -167,6 +176,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=86400"},
         )
+
+    @app.get("/statistics", response_class=HTMLResponse)
+    async def statistics_page():
+        worker = app.state.statistics
+        return HTMLResponse(render_statistics(worker.snapshot, overdue=worker.overdue))
 
     @app.get("/health")
     async def health():

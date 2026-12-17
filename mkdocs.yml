@@ -41,6 +41,7 @@ nav:
       - Grove and Acorn: acorn-integration.md
       - Protocol Surface: protocol-surface.md
   - Policy Briefs:
+      - Sponsored Storage (proposal): policy-briefs/sponsored-storage.md
       - BUD-13 Path-Based Upload: policy-briefs/bud-13-path-upload.md
   - Operate Grove:
       - Getting Started: getting-started.md

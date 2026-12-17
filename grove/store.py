@@ -8,7 +8,16 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import AsyncIterable
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
+
+
+class StorageSummary(NamedTuple):
+    count: int
+    size: int
+    collected: datetime
 
 
 class BlobTooLarge(ValueError):
@@ -58,6 +67,12 @@ class BlobStore:
         with self._connect() as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS storage_summary (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    object_count INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    collected_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS blob (
                     sha256 TEXT PRIMARY KEY,
                     size INTEGER NOT NULL,
@@ -82,6 +97,35 @@ class BlobStore:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
+
+    def read_summary(self) -> StorageSummary | None:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT object_count, total_bytes, collected_at FROM storage_summary"
+            ).fetchone()
+        if row is None:
+            return None
+        return StorageSummary(row[0], row[1], datetime.fromtimestamp(row[2], UTC))
+
+    def collect_summary(self) -> StorageSummary:
+        # Scan in a single read statement. Only the summary write needs a
+        # writer lock, so uploads can continue while the aggregate runs.
+        uri = self.database_path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+            deadline = time.monotonic() + 60
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+            collected = int(time.time())
+            count, size = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blob"
+            ).fetchone()
+            db.set_progress_handler(None, 0)
+            with db:
+                db.execute(
+                    "INSERT OR REPLACE INTO storage_summary "
+                    "(id, object_count, total_bytes, collected_at) VALUES (1, ?, ?, ?)",
+                    (count, size, collected),
+                )
+        return StorageSummary(count, size, datetime.fromtimestamp(collected, UTC))
 
     def path_for(self, sha256: str) -> Path:
         return self.blob_dir / sha256[:2] / sha256

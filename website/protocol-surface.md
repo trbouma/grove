@@ -16,12 +16,27 @@ Grove implements a bounded subset of the
 | `HEAD` | `/upload` | Signed `upload` event | Validate hash, size, type, and policy before upload. |
 | `GET` | `/list/<pubkey>` | Signed `list` event from that pubkey | Return cursor-paginated owner descriptors. |
 | `DELETE` | `/<sha256>[.ext]` | Signed `delete` event | Remove the caller's owner reference. |
+| `GET` | `/statistics` | Public | Show the number of stored objects and their total size in MB. |
 | `GET` | `/health` | Public | Return `{"status":"ok"}`. |
 | `GET` | `/` | Public | Return the browser homepage or JSON server information according to `Accept`. |
 
 Browser requests that accept `text/html` receive the Grove instance page.
 Protocol clients continue to receive the server name, version, and implemented
 BUD identifiers as JSON.
+
+The homepage links to **Statistics**. A background task summarizes the
+SQLite blob index hourly and replaces a single saved row in `grove.db`.
+On startup Grove reuses a fresh summary, or collects one in the background
+if missing or due. No scheduler or external monitoring service is required.
+Page views only render the in-memory snapshot. Uploads and deletions
+appear at the next collection. Until the first successful collection the
+page shows a pending message. If collection fails, Grove retains the last
+summary, marks overdue figures and retries in an hour.
+
+Each digest counts once, regardless of how many owners share it. Size is
+the sum of recorded object sizes in decimal MB (1 MB = 1,000,000 bytes).
+It excludes metadata, temporary files and filesystem overhead. The page
+shows the collection time in UTC and exposes no owner keys or object names.
 
 ## Authorization
 
