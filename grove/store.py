@@ -13,11 +13,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
+DAY = 86_400
+SIZE_LIMITS = (10_000, 100_000, 1_000_000, 10_000_000)
+
 
 class StorageSummary(NamedTuple):
     count: int
     size: int
     collected: datetime
+    uploaders: int
+    uploads_day: int
+    growth_week: int | None
+    size_counts: tuple[int, ...]
+    largest_bytes: float
+    top_five_bytes: float
 
 
 class BlobTooLarge(ValueError):
@@ -79,6 +88,37 @@ class BlobStore:
                     media_type TEXT NOT NULL,
                     uploaded INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS storage_history (
+                    collected_at INTEGER PRIMARY KEY,
+                    total_bytes INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO storage_history
+                    SELECT collected_at, total_bytes FROM storage_summary;
+                CREATE TABLE IF NOT EXISTS storage_breakdown (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    collected_at INTEGER NOT NULL,
+                    uploaders INTEGER NOT NULL,
+                    uploads_day INTEGER NOT NULL,
+                    growth_week INTEGER,
+                    largest_bytes REAL NOT NULL,
+                    top_five_bytes REAL NOT NULL,
+                    tiny INTEGER NOT NULL, small INTEGER NOT NULL,
+                    medium INTEGER NOT NULL, large INTEGER NOT NULL,
+                    huge INTEGER NOT NULL
+                );
+                -- Retain just a count by original upload second when the
+                -- last owner removes an object between hourly collections.
+                CREATE TABLE IF NOT EXISTS removed_uploads (
+                    uploaded INTEGER PRIMARY KEY,
+                    amount INTEGER NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS count_recent_removals
+                AFTER DELETE ON blob
+                WHEN OLD.uploaded > CAST(strftime('%s','now') AS INTEGER) - 86400
+                BEGIN
+                    INSERT INTO removed_uploads VALUES (OLD.uploaded, 1)
+                    ON CONFLICT(uploaded) DO UPDATE SET amount = amount + 1;
+                END;
                 CREATE TABLE IF NOT EXISTS blob_owner (
                     sha256 TEXT NOT NULL,
                     pubkey TEXT NOT NULL,
@@ -101,31 +141,123 @@ class BlobStore:
     def read_summary(self) -> StorageSummary | None:
         with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT object_count, total_bytes, collected_at FROM storage_summary"
+                """SELECT object_count, total_bytes, collected_at,
+                          uploaders, uploads_day, growth_week,
+                          largest_bytes, top_five_bytes,
+                          tiny, small, medium, large, huge
+                   FROM storage_summary
+                   JOIN storage_breakdown USING (id, collected_at)"""
             ).fetchone()
         if row is None:
             return None
-        return StorageSummary(row[0], row[1], datetime.fromtimestamp(row[2], UTC))
+        return StorageSummary(
+            row[0],
+            row[1],
+            datetime.fromtimestamp(row[2], UTC),
+            row[3],
+            row[4],
+            row[5],
+            row[8:],
+            row[6],
+            row[7],
+        )
+
+    @staticmethod
+    def _inventory(db: sqlite3.Connection, collected: int) -> StorageSummary:
+        count, size, recent, *bands = db.execute(
+            """SELECT COUNT(*), COALESCE(SUM(size), 0),
+                      COUNT(*) FILTER (WHERE uploaded > ? AND uploaded <= ?),
+                      COUNT(*) FILTER (WHERE size < ?),
+                      COUNT(*) FILTER (WHERE size >= ? AND size < ?),
+                      COUNT(*) FILTER (WHERE size >= ? AND size < ?),
+                      COUNT(*) FILTER (WHERE size >= ? AND size < ?),
+                      COUNT(*) FILTER (WHERE size >= ?)
+               FROM blob""",
+            (collected - DAY, collected, *(n for n in SIZE_LIMITS for _ in range(2))),
+        ).fetchone()
+        removed = db.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM removed_uploads
+               WHERE uploaded > ? AND uploaded <= ?""",
+            (collected - DAY, collected),
+        ).fetchone()[0]
+        # Attribute each object's bytes equally to its current owners.
+        # Only aggregate values leave the query.
+        owners, largest, top_five = db.execute(
+            """WITH shares AS (
+                   SELECT sha256, 1.0 * size / COUNT(*) AS share
+                   FROM blob JOIN blob_owner USING (sha256) GROUP BY sha256
+               ), totals AS (
+                   SELECT SUM(share) AS bytes
+                   FROM shares JOIN blob_owner USING (sha256) GROUP BY pubkey
+               )
+               SELECT COUNT(*), COALESCE(MAX(bytes), 0),
+                      (SELECT TOTAL(bytes) FROM
+                          (SELECT bytes FROM totals ORDER BY bytes DESC LIMIT 5))
+               FROM totals"""
+        ).fetchone()
+        week = collected - 7 * DAY
+        baseline = db.execute(
+            """SELECT total_bytes FROM storage_history
+               WHERE collected_at BETWEEN ? AND ?
+               ORDER BY collected_at DESC LIMIT 1""",
+            (week - 3600, week),
+        ).fetchone()
+        return StorageSummary(
+            count,
+            size,
+            datetime.fromtimestamp(collected, UTC),
+            owners,
+            recent + removed,
+            size - baseline[0] if baseline else None,
+            tuple(bands),
+            largest,
+            top_five,
+        )
 
     def collect_summary(self) -> StorageSummary:
-        # Scan in a single read statement. Only the summary write needs a
-        # writer lock, so uploads can continue while the aggregate runs.
+        # Read all aggregates from one WAL snapshot, then release it before
+        # taking a short write lock to publish the summary and prune history.
         uri = self.database_path.absolute().as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
             deadline = time.monotonic() + 60
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
-            collected = int(time.time())
-            count, size = db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blob"
-            ).fetchone()
+            with db:
+                db.execute("BEGIN")
+                collected = int(time.time())
+                snapshot = self._inventory(db, collected)
             db.set_progress_handler(None, 0)
             with db:
                 db.execute(
                     "INSERT OR REPLACE INTO storage_summary "
                     "(id, object_count, total_bytes, collected_at) VALUES (1, ?, ?, ?)",
-                    (count, size, collected),
+                    (snapshot.count, snapshot.size, collected),
                 )
-        return StorageSummary(count, size, datetime.fromtimestamp(collected, UTC))
+                db.execute(
+                    """INSERT OR REPLACE INTO storage_breakdown
+                       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        collected,
+                        snapshot.uploaders,
+                        snapshot.uploads_day,
+                        snapshot.growth_week,
+                        snapshot.largest_bytes,
+                        snapshot.top_five_bytes,
+                        *snapshot.size_counts,
+                    ),
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO storage_history VALUES (?, ?)",
+                    (collected, snapshot.size),
+                )
+                db.execute(
+                    "DELETE FROM storage_history WHERE collected_at < ?",
+                    (collected - 8 * DAY,),
+                )
+                db.execute(
+                    "DELETE FROM removed_uploads WHERE uploaded <= ?",
+                    (collected - DAY,),
+                )
+        return snapshot
 
     def path_for(self, sha256: str) -> Path:
         return self.blob_dir / sha256[:2] / sha256

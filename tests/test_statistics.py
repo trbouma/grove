@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 
 from starlette.testclient import TestClient
 from test_grove import authorization, public_key, settings, signing_key, upload
@@ -56,6 +57,13 @@ def test_statistics_count_shared_bytes_once(tmp_path):
         advance_hour(app, client)
         first = client.get("/statistics")
         assert "<dd>2</dd>" in first.text and "1.25 <small>MB" in first.text
+        summary = app.state.store.read_summary()
+        assert summary.uploaders == 2
+        assert summary.uploads_day == 2
+        assert summary.size_counts == (0, 0, 2, 0, 0)
+        assert summary.largest_bytes == 875_000
+        assert summary.top_five_bytes == 1_250_000
+        assert "70.0%" in first.text and "100.0%" in first.text
         for secret in (digest, public_key(alice), public_key(bob)):
             assert secret not in first.text
         for key in (alice, bob):
@@ -69,6 +77,8 @@ def test_statistics_count_shared_bytes_once(tmp_path):
         assert client.get("/statistics").text == first.text
         advance_hour(app, client)
         updated = client.get("/statistics")
+        assert app.state.statistics.snapshot.uploads_day == 2
+        assert app.state.statistics.snapshot.uploaders == 1
         assert "<dd>1</dd>" in updated.text and "0.50 <small>MB" in updated.text
 
 
@@ -109,19 +119,22 @@ def test_page_never_collects_while_waiting_for_first_summary(tmp_path, monkeypat
     assert calls == [1]
 
 
-def test_restart_reuses_fresh_summary_and_honours_original_deadline(tmp_path):
+def test_restart_reuses_fresh_summary_and_honours_original_deadline(
+    tmp_path, monkeypatch
+):
     config = settings(tmp_path)
     store = BlobStore(config.data_dir, config.public_url)
     store.initialize()
     saved = store.collect_summary()
-    with store._connect() as db:
-        db.execute("UPDATE storage_summary SET collected_at = collected_at - 1200")
+    now = saved.collected.timestamp() + 1200
+    monkeypatch.setattr("grove.statistics.time", SimpleNamespace(time=lambda: now))
     worker = StatisticsWorker(store)
-    delay = asyncio.run(worker.refresh())
-    assert 2390 < delay <= 2400
-    assert worker.snapshot.collected == saved.collected - timedelta(seconds=1200)
-    with store._connect() as db:
-        db.execute("UPDATE storage_summary SET collected_at = collected_at - 2400")
+    assert asyncio.run(worker.refresh()) == 2400
+    assert worker.snapshot == saved
+    now += 2400
+    monkeypatch.setattr(
+        "grove.store.time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    )
     restarted = StatisticsWorker(store)
     assert INTERVAL == 3600
     assert 3590 < asyncio.run(restarted.refresh()) <= INTERVAL
@@ -155,3 +168,67 @@ def test_background_collection_without_visitors(tmp_path, monkeypatch):
     monkeypatch.setattr(worker.stopping, "wait", lambda: asyncio.sleep(0))
     asyncio.run(worker.run())
     assert calls == [1, 1]
+
+
+def test_size_thresholds_concentration_and_day_boundary(tmp_path, monkeypatch):
+    store = BlobStore(tmp_path, "https://grove.example")
+    store.initialize()
+    now = int(time.time())
+    monkeypatch.setattr(
+        "grove.store.time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    )
+    sizes = [0, 9999, 10000, 100000, 1000000, 10000000]
+    with store._connect() as db:
+        for i, size in enumerate(sizes):
+            uploaded = now - 86400 + i
+            db.execute(
+                "INSERT INTO blob VALUES (?,?,?,?)",
+                (str(i), size, "text/plain", uploaded),
+            )
+            db.execute(
+                "INSERT INTO blob_owner VALUES (?,?,?)", (str(i), str(i), uploaded)
+            )
+        db.execute("INSERT INTO blob VALUES ('7',1,'text/plain',?)", (now,))
+        db.execute("INSERT INTO blob_owner VALUES ('7','0',?)", (now,))
+    summary = store.collect_summary()
+    assert summary.size_counts == (3, 1, 1, 1, 1)
+    assert summary.uploaders == 6
+    assert summary.uploads_day == 6
+    assert summary.largest_bytes == 10000000
+    assert summary.top_five_bytes == sum(sizes)
+    assert summary.growth_week is None
+    assert store.read_summary() == summary
+
+
+def test_upgrade_and_weekly_change(tmp_path, monkeypatch):
+    store = BlobStore(tmp_path, "https://grove.example")
+    now = int(time.time())
+    week = 7 * 86400
+    with sqlite3.connect(store.database_path) as db:
+        db.execute("""CREATE TABLE storage_summary (
+            id INTEGER PRIMARY KEY, object_count INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL, collected_at INTEGER NOT NULL)""")
+        db.execute("INSERT INTO storage_summary VALUES (1,1,500,?)", (now - week,))
+    store.initialize()
+    assert store.read_summary() is None
+    monkeypatch.setattr(
+        "grove.store.time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    )
+    assert store.collect_summary().growth_week == -500
+    with store._connect() as db:
+        db.execute("INSERT INTO blob VALUES ('blob',1000,'text/plain',?)", (now,))
+        db.execute("INSERT INTO blob_owner VALUES ('blob','key',?)", (now,))
+    assert store.collect_summary().growth_week == 500
+    now += 3601
+    assert store.collect_summary().growth_week is None
+    with store._connect() as db:
+        db.execute("DELETE FROM blob")
+    assert store.collect_summary().uploads_day == 1
+    now += 2 * 86400
+    assert store.collect_summary().uploads_day == 0
+    with store._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM removed_uploads").fetchone()[0] == 0
+        assert (
+            db.execute("SELECT MIN(collected_at) FROM storage_history").fetchone()[0]
+            >= now - 8 * 86400
+        )

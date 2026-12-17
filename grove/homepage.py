@@ -141,7 +141,26 @@ def _page_header(title: str) -> str:
     }}
     .inventory small {{ font-size: .5em; }}
     .inventory p {{ color: var(--muted); font-size: .9rem; line-height: 1.6; }}
+    .inventory .activity {{ grid-template-columns: repeat(3,minmax(0,1fr)); }}
+    .inventory .activity .panel {{ padding: 1.25rem; }}
+    .inventory .activity dd {{ font-size: clamp(1.35rem, 3vw, 2rem); }}
+    .inventory .pending {{ font-size: 1rem; color: var(--muted); }}
+    .inventory .breakdown {{ margin-top: 1rem; }}
+    .inventory .breakdown .panel {{ padding: 1.35rem; }}
+    .inventory h2 {{ font-size: 1.15rem; }}
+    .stat-line {{
+      display: grid; align-items: center; grid-template-columns: auto 1fr auto;
+      gap: .8rem; margin: .9rem 0; font-size: .9rem;
+      font-variant-numeric: tabular-nums;
+    }}
+    .stat-line span {{ min-width: 7.5rem; }}
+    .stat-line b {{ min-width: 3rem; text-align: right; }}
+    .stat-line meter {{ width: 100%; min-width: 0; height: 1rem; }}
+    .stat-line meter::-webkit-meter-bar {{ background: var(--soft); border: 0; }}
+    .stat-line meter::-webkit-meter-optimum-value {{ background: var(--green); }}
+    .stat-line meter::-moz-meter-bar {{ background: var(--green); }}
     @media (max-width: 47rem) {{
+      .inventory .activity {{ grid-template-columns: 1fr; }}
       .shell {{ width: min(100% - 1.2rem, 68rem); }}
       .hero, .grid {{ grid-template-columns: 1fr; }}
       .hero {{ padding: 1.4rem; }}
@@ -298,14 +317,44 @@ def _format_size(size: int) -> str:
     return f"{size:,} bytes"
 
 
+def _meter(label: str, value: float, maximum: int, text: str) -> str:
+    return f"""<div class="stat-line"><span>{escape(label)}</span>
+        <meter aria-label="{escape(label)}" min="0" max="{max(1, maximum)}"
+               value="{value}"></meter><b>{text}</b></div>"""
+
+
+def _growth(value: int | None) -> str:
+    if value is None:
+        return '<span class="pending">Awaiting baseline</span>'
+    sign = "+" if value > 0 else "−" if value < 0 else ""
+    amount = abs(value)
+    if 0 < amount < 10_000:
+        return f"{sign}{amount:,} <small>bytes</small>"
+    return f"{sign}{amount / 1_000_000:,.2f} <small>MB</small>"
+
+
 def render_statistics(snapshot: StorageSummary | None, *, overdue: bool) -> str:
     if snapshot is None:
         summary = "<p>Awaiting the first hourly storage summary.</p>"
     else:
-        count, size, collected = snapshot
+        count, size, collected = snapshot.count, snapshot.size, snapshot.collected
+        bands = ("Under 10 KB", "10–100 KB", "100 KB–1 MB", "1–10 MB", "10 MB and up")
+        distribution = "".join(
+            _meter(label, n, count, f"{n:,}")
+            for label, n in zip(bands, snapshot.size_counts, strict=True)
+        )
+        shares = ""
+        for label, total in (
+            ("Largest uploader", snapshot.largest_bytes),
+            ("Top five combined", snapshot.top_five_bytes),
+        ):
+            percent = f"{total / size:.1%}" if size else "—"
+            shares += _meter(label, min(total, size), size, percent)
         cadence = "Hourly update overdue" if overdue else "Updated hourly"
         megabytes = "&lt;0.01" if 0 < size < 10_000 else f"{size / 1_000_000:,.2f}"
         summary = f"""
+      <p>Updated <time datetime="{collected.isoformat()}">
+        {collected:%Y-%m-%d %H:%M:%S} UTC</time> · {cadence}.</p>
       <dl class="grid">
         <div class="panel">
           <dt>Stored objects</dt>
@@ -316,10 +365,34 @@ def render_statistics(snapshot: StorageSummary | None, *, overdue: bool) -> str:
           <dd>{megabytes} <small>MB</small></dd>
         </div>
       </dl>
-      <p>Each unique object counts once, even when shared.
-        1 MB = 1,000,000 bytes.</p>
-      <p>Updated <time datetime="{collected.isoformat()}">
-        {collected:%Y-%m-%d %H:%M:%S} UTC</time> · {cadence}.</p>"""
+      <dl class="grid activity">
+        <div class="panel">
+          <dt>Distinct uploader keys</dt>
+          <dd>{snapshot.uploaders:,}</dd>
+        </div>
+        <div class="panel">
+          <dt>New objects · 24 hours</dt>
+          <dd>{snapshot.uploads_day:,}</dd>
+        </div>
+        <div class="panel">
+          <dt>Net storage change · 7 days</dt>
+          <dd>{_growth(snapshot.growth_week)}</dd>
+        </div>
+      </dl>
+      <div class="grid breakdown">
+        <section class="panel">
+          <h2>Objects by size</h2>
+          {distribution}
+        </section>
+        <section class="panel">
+          <h2>Share of stored bytes</h2>
+          {shares}
+          <p>Shared objects count once. Their bytes are split equally
+            among current owners. One person may use several keys.</p>
+        </section>
+      </div>
+      <p>1 MB = 1,000,000 bytes. New objects include subsequent deletions.
+        Weekly change includes additions and removals.</p>"""
     return (
         _page_header("Statistics")
         + f"""

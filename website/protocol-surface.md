@@ -25,7 +25,8 @@ Protocol clients continue to receive the server name, version, and implemented
 BUD identifiers as JSON.
 
 The homepage links to **Statistics**. A background task summarizes the
-SQLite blob index hourly and replaces a single saved row in `grove.db`.
+SQLite blob index hourly, saving the latest summary and eight days of
+aggregate storage totals in `grove.db`.
 On startup Grove reuses a fresh summary, or collects one in the background
 if missing or due. No scheduler or external monitoring service is required.
 Page views only render the in-memory snapshot. Uploads and deletions
@@ -37,6 +38,25 @@ Each digest counts once, regardless of how many owners share it. Size is
 the sum of recorded object sizes in decimal MB (1 MB = 1,000,000 bytes).
 It excludes metadata, temporary files and filesystem overhead. The page
 shows the collection time in UTC and exposes no owner keys or object names.
+
+### Reading the statistics
+
+- **Distinct uploader keys** counts public keys with at least one current
+  ownership link. A person can use more than one key.
+- **New objects** counts new digests added in the preceding 24 hours.
+  Uploading an existing object again adds nothing. Deleting an object
+  does not subtract its upload. Adding it again after removal counts as a
+  new object. Grove keeps recent removal counts by original upload second
+  for this calculation. Deletions before the upgrade cannot be recovered.
+- **Net storage change** compares the current byte total with the latest
+  sample at or before the seven-day mark, allowing up to an hour of drift.
+  A missing baseline displays as pending. Deletions can make growth negative.
+- **Objects by size** groups unique objects into decimal size bands.
+  Lower bounds are inclusive. Each bar shows a fraction of the object count.
+- **Share of stored bytes** attributes an equal portion of each object to
+  each current owner key. The top five include the largest uploader. With
+  fewer than five keys the combined figure covers all owners. With zero
+  stored bytes there is no percentage to report.
 
 ## Authorization
 
